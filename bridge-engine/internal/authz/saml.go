@@ -78,7 +78,7 @@ func newSAML(c config.SAML) (*samlAuth, error) {
 		}
 	} else {
 		// A new key each start: fine unless the provider encrypts assertions.
-		key, err := rsa.GenerateKey(rand.Reader, 2048)
+		key, err := rsa.GenerateKey(rand.Reader, 3072)
 		if err != nil {
 			return nil, err
 		}

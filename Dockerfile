@@ -17,7 +17,8 @@ RUN export CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH && \
     go build -ldflags "-s -w -X main.version=$VERSION" -o /out/ark ./cmd/bridge && \
     go build -ldflags "-s -w" -o /out/demo-echo ./cmd/demo-echo
 
-FROM alpine:3.22
+FROM alpine:3.24
+RUN apk upgrade --no-cache
 RUN addgroup -S -g 10001 ark && adduser -S -u 10001 ark -G ark && mkdir /data && chown ark:ark /data
 COPY --from=build /out/ark /out/demo-echo /usr/local/bin/
 USER ark
