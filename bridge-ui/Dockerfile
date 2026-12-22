@@ -13,6 +13,7 @@ COPY --from=web /web/dist ./dist
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -ldflags "-s -w" -o /out/console .
 
 FROM alpine:3.24
+RUN apk upgrade --no-cache
 RUN addgroup -S console && adduser -S console -G console
 COPY --from=build /out/console /usr/local/bin/console
 USER console
