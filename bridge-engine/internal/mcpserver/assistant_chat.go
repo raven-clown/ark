@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -25,8 +26,6 @@ const (
 	maxChatSession = 200
 )
 
-// understandPrompt is the first pass: work out what the person means, or
-// ask them, before anything is looked up or changed.
 const understandPrompt = `You are the first step of ARK's assistant. ARK is a Kafka callback bridge: pipelines consume a Kafka topic, call an HTTP endpoint per message, and produce the answer to another topic, with retries, dead-letter and reject topics, data rules and routing rules.
 
 Read the conversation and the person's latest message. Work out precisely what they want, in plain words, naming pipelines, topics, numbers and time ranges they mean. A hint from ARK's own parser is included; use it, but trust the person's words over it.
@@ -71,15 +70,11 @@ type awaitingYes struct {
 	tool, token string
 }
 
-// Short replies that mean yes or no to a previewed change, in the
-// languages the assistant answers in.
 var (
 	yesWords = []string{"yes", "yep", "confirm", "apply", "go ahead", "do it", "ok", "okay", "sure", "ยืนยัน", "ใช่", "ตกลง", "โอเค", "ใช้ได้", "ทำเลย", "จัดไป", "เอาเลย", "确认", "確認", "是的", "好的", "可以", "应用", "套用"}
 	noWords  = []string{"no", "cancel", "stop", "don't", "wait", "ไม่", "ยกเลิก", "อย่า", "รอก่อน", "不", "取消", "别", "別"}
 )
 
-// answersPreview reports whether message is a clear yes (true, true) or no
-// (false, true) to a pending change; anything longer or unclear is neither.
 func answersPreview(message string) (yes, clear bool) {
 	m := strings.ToLower(strings.TrimSpace(message))
 	if m == "" || len([]rune(m)) > 40 {
@@ -105,8 +100,6 @@ func answersPreview(message string) (yes, clear bool) {
 	return false, false
 }
 
-// notePreview remembers or clears a pending change from a config tool's
-// result.
 func (s *chatSession) notePreview(tool, result string, isErr bool) {
 	if tool != "create_pipeline" && tool != "apply_pipeline_config" || isErr {
 		return
@@ -287,10 +280,6 @@ func extractJSON(s string) map[string]string {
 	return out
 }
 
-// Chat answers one message: first it works out what the person means
-// (asking back when something essential is missing), then it looks things
-// up and acts through the same MCP tools any agent uses, within the
-// caller's scope and the project's ai_access.
 func (a *assistant) Chat(ctx context.Context, caller authz.Caller, conversationID, project, message, reply string) (ChatOut, error) {
 	s, id, err := a.session(ctx, conversationID, caller, project)
 	if err != nil {
@@ -305,8 +294,6 @@ func (a *assistant) Chat(ctx context.Context, caller authz.Caller, conversationI
 	}
 	lang := replyLanguage(reply, message)
 
-	// A yes to a previewed change applies it here rather than trusting the
-	// model to pass the confirm token back; a no drops it.
 	if p := s.pending; p != nil {
 		if yes, clear := answersPreview(message); clear {
 			s.pending = nil
@@ -351,7 +338,7 @@ func (a *assistant) Chat(ctx context.Context, caller authz.Caller, conversationI
 	if out.Understood != "" {
 		system += "\nWhat the person wants, restated: " + out.Understood
 	}
-	system += "\nThe person sees your answer as Markdown. They can't see tool results, so say what you found."
+	system += "\nThe person sees your answer as Markdown. They can't see tool results, so say what you found. They can't call tools either, so don't name them; say what you checked or did in plain words."
 	system += "\nEvery time from the tools is ISO 8601 in " + a.d.loc().String() + ", the engine's timezone. Quote times exactly as given, in that zone and format; never convert them to another zone."
 	if lang != "" {
 		system += "\nWrite your whole answer in " + languageNames[lang] + ", even though the tool results are in English."
@@ -371,11 +358,8 @@ func (a *assistant) Chat(ctx context.Context, caller authz.Caller, conversationI
 			return out, err
 		}
 		if reply.Done || len(reply.Message.ToolCalls) == 0 {
-			out.Answer = strings.TrimSpace(reply.Message.Text)
-			if lang != "" && !written(out.Answer, lang) {
-				out.Answer = rewriteIn(ctx, provider, lang, out.Answer)
-				reply.Message.Text = out.Answer
-			}
+			out.Answer = polish(ctx, provider, lang, strings.TrimSpace(reply.Message.Text), s.tools)
+			reply.Message.Text = out.Answer
 			s.history = append(s.history, reply.Message)
 			return out, nil
 		}
@@ -414,17 +398,11 @@ func (a *assistant) applyPending(ctx context.Context, provider llm.Provider, s *
 	if err != nil {
 		return out, err
 	}
-	out.Answer = strings.TrimSpace(res.Message.Text)
-	if lang != "" && !written(out.Answer, lang) {
-		out.Answer = rewriteIn(ctx, provider, lang, out.Answer)
-	}
+	out.Answer = polish(ctx, provider, lang, strings.TrimSpace(res.Message.Text), s.tools)
 	s.history = append(s.history, llm.Message{Role: "user", Text: message}, llm.Message{Role: "assistant", Text: out.Answer})
 	return out, nil
 }
 
-// parserWouldAsk reports whether interpret_request also found something the
-// tools can't answer. Small models ask back about things a tool would find,
-// so a question goes to the person only when the parser agrees one is needed.
 func parserWouldAsk(hint string) bool {
 	var h struct {
 		AskTheUser []string `json:"ask_the_user"`
@@ -435,8 +413,6 @@ func parserWouldAsk(hint string) bool {
 	return len(h.AskTheUser) > 0
 }
 
-// languageNames are the languages an answer can be asked for, by code: the
-// console's own languages, plus the scripts scriptOf recognizes.
 var languageNames = map[string]string{
 	"en":      "English",
 	"th":      "Thai",
@@ -447,9 +423,6 @@ var languageNames = map[string]string{
 	"ko":      "Korean",
 }
 
-// replyLanguage picks the language to answer in: the one the person chose in
-// the console, or else the one their message is written in. It returns ""
-// when neither says anything beyond plain English.
 func replyLanguage(chosen, message string) string {
 	if _, ok := languageNames[chosen]; ok {
 		return chosen
@@ -457,8 +430,8 @@ func replyLanguage(chosen, message string) string {
 	return scriptOf(message)
 }
 
-// written reports whether text is in language code's script.
 func written(text, code string) bool {
+	prose := codeOrURL.ReplaceAllString(text, " ")
 	want := code
 	switch code {
 	case "en":
@@ -466,26 +439,98 @@ func written(text, code string) bool {
 	case "zh-Hans", "zh-Hant":
 		want = "zh"
 	}
-	return scriptOf(text) == want
+	counts := scriptCounts(prose)
+	for script, n := range counts {
+		if n > 0 && script != want {
+			return false
+		}
+	}
+	if want != "" && counts[want] == 0 {
+		return false
+	}
+	return want == "" || longestLatinRun(prose) < 7
 }
 
-// rewriteIn asks the model once to put an answer that drifted into another
-// language into the one asked for, keeping the original if that fails.
-func rewriteIn(ctx context.Context, provider llm.Provider, code, answer string) string {
-	prompt := "Rewrite the user's text in " + languageNames[code] + ". Keep every name, number, time, topic, URL, Markdown mark and code span exactly as it is. Reply with only the rewritten text."
+var codeOrURL = regexp.MustCompile("(?s)```.*?```|`[^`]*`|https?://\\S+")
+
+func scriptCounts(s string) map[string]int {
+	out := map[string]int{}
+	for _, r := range s {
+		switch {
+		case unicode.Is(unicode.Thai, r):
+			out["th"]++
+		case unicode.In(r, unicode.Hiragana, unicode.Katakana):
+			out["ja"]++
+		case unicode.Is(unicode.Hangul, r):
+			out["ko"]++
+		case unicode.Is(unicode.Han, r):
+			out["zh"]++
+		}
+	}
+	return out
+}
+
+func longestLatinRun(s string) int {
+	best, run := 0, 0
+	for _, w := range strings.Fields(s) {
+		w = strings.Trim(w, ".,:;!?()[]*\"'“”-—")
+		latin := w != ""
+		for _, r := range w {
+			if !(r < utf8.RuneSelf && (unicode.IsLetter(r) || r == '\'' || r == '-')) {
+				latin = false
+				break
+			}
+		}
+		if latin {
+			run++
+			best = max(best, run)
+		} else if w != "" {
+			run = 0
+		}
+	}
+	return best
+}
+
+func mentionsTools(answer string, tools []llm.Tool) []string {
+	var out []string
+	for _, t := range tools {
+		if strings.Contains(answer, t.Name) {
+			out = append(out, t.Name)
+		}
+	}
+	return out
+}
+
+func polish(ctx context.Context, provider llm.Provider, code, answer string, tools []llm.Tool) string {
+	named := mentionsTools(answer, tools)
+	if (code == "" || written(answer, code)) && len(named) == 0 {
+		return answer
+	}
+	prompt := "Rewrite the user's text"
+	if code != "" {
+		prompt += " entirely in " + languageNames[code] + ", leaving no sentence in another language"
+	}
+	prompt += ". Keep every name, number, time, unit, topic, URL, Markdown mark and code span exactly as it is."
+	if len(named) > 0 {
+		prompt += " These are internal tool names the reader can't use: " + strings.Join(named, ", ") + ". Replace each mention with what it does in plain words, or drop it."
+	}
+	prompt += " Reply with only the rewritten text."
 	r, err := provider.Chat(ctx, prompt, []llm.Message{{Role: "user", Text: answer}}, nil)
 	if err != nil {
 		return answer
 	}
-	if t := strings.TrimSpace(r.Message.Text); t != "" && written(t, code) {
-		return t
+	t := strings.TrimSpace(r.Message.Text)
+	if t == "" || (code != "" && !written(t, code) && written(answer, code)) {
+		return answer
 	}
-	return answer
+	return t
 }
 
-// scriptOf names the language of a message when its script makes it plain:
-// th, ja, ko or zh, and "" for Latin script. Small models tend to answer in
-// English after reading English tool results unless they're told.
+// rewriteIn is polish for language only.
+func rewriteIn(ctx context.Context, provider llm.Provider, code, answer string) string {
+	return polish(ctx, provider, code, answer, nil)
+}
+
 func scriptOf(s string) string {
 	var thai, kana, hangul, han int
 	for _, r := range s {
@@ -536,9 +581,7 @@ func (c *Console) assistantRoutes(mux *http.ServeMux) {
 			ConversationID string `json:"conversation_id"`
 			Project        string `json:"project"`
 			Message        string `json:"message"`
-			// Reply is the language to answer in (en, th, zh-Hans, zh-Hant);
-			// empty follows the language of the message.
-			Reply string `json:"reply_language"`
+			Reply          string `json:"reply_language"`
 		}
 		if !readJSON(w, r, &in) {
 			return
